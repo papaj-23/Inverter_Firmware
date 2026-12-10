@@ -16,8 +16,10 @@
 #define RUN_REQUESTED (1UL << 17)
 #define OVERCURRENT_TRIP_COUNTS 742 /* 12 A with the nominal current-sense gain. */
 #define TWO_PI 6.28318530718f
-#define PRECHARGE_ON_MV 315000
+#define PRECHARGE_ON_MV 305000
 #define PRECHARGE_OFF_MV 250000
+#define ADC_MV_PER_COUNT (2652.0f / 2048.0f)
+#define VDC_MV_PER_COUNT (ADC_MV_PER_COUNT * ((4.0f * 499000.0f + 6200.0f) / 6200.0f))
 #define FREQUENCY_RAMP_HZ_PER_SECOND 5.0f
 #define CURRENT_RMS_WINDOW_SECONDS 0.2f
 
@@ -45,7 +47,8 @@ static PwmState_t pwmState = PWM_STOPPED;
 
 static volatile uint32_t commandWord = INVERTER_MIN_HZ;
 static volatile bool overcurrentTrip;
-static volatile int16_t latestVdcCounts;
+static volatile bool dcLinkCharged;
+static volatile int32_t latestVdcMv;
 static volatile uint32_t sampleSequence;
 static volatile bool samplesReady;
 
@@ -53,7 +56,7 @@ static uint32_t rmsWindowSamples;
 static uint32_t rmsSamplesCollected;
 static CurrentSquares_t currentSquares;
 static volatile CurrentSquares_t latestCurrentSquares;
-static volatile bool currentRmsReady;
+static volatile bool currentRmsReady = false;
 
 void DisableDrive(void)
 {
@@ -98,40 +101,26 @@ void Inverter_StartAcquisition(void)
 
 InverterState_t Inverter_SetCommand(InverterCommand_t command, const InverterMeasurements_t *measurements)
 {
-    static bool dcLinkCharged;
-    const bool wasCharged = dcLinkCharged;
-    if (measurements != NULL)
-    {
-        const int32_t onThresholdMv = inverterPrechargeThresholdMv;
-        dcLinkCharged = measurements->vdc_mv > PRECHARGE_OFF_MV &&
-                        (wasCharged || measurements->vdc_mv >= onThresholdMv);
-    }
-
-    if (dcLinkCharged && !wasCharged)
-    {
-        HAL_GPIO_WritePin(PRECHARGE_GPIO_Port, PRECHARGE_Pin, GPIO_PIN_SET);
-    }
-
     const uint32_t request = command.frequency_hz | (command.run_requested ? RUN_REQUESTED : 0U);
-    if (measurements != NULL && dcLinkCharged && command.run_requested && !overcurrentTrip &&
-        HAL_GPIO_ReadPin(PRECHARGE_GPIO_Port, PRECHARGE_Pin) == GPIO_PIN_SET)
+    /* Publish the decision atomically with respect to the ADC interrupt clearing PWM_ALLOWED. */
+    const uint32_t interruptMask = __get_PRIMASK();
+    __disable_irq();
+    const bool charged = dcLinkCharged;
+    const bool pwmWasAllowed = (commandWord & PWM_ALLOWED) != 0U;
+    const bool pwmAllowed = measurements != NULL && charged && command.run_requested && !overcurrentTrip &&
+                            HAL_GPIO_ReadPin(PRECHARGE_GPIO_Port, PRECHARGE_Pin) == GPIO_PIN_SET;
+    commandWord = pwmAllowed ? request | PWM_ALLOWED : request;
+    __set_PRIMASK(interruptMask);
+
+    if (pwmAllowed)
     {
-        commandWord = request | PWM_ALLOWED;
         return INVERTER_RUN;
     }
-
-    const bool pwmWasAllowed = (commandWord & PWM_ALLOWED) != 0U;
-    commandWord = request;
     if (pwmWasAllowed)
     {
         DisableDrive();
     }
-    if (!dcLinkCharged && wasCharged)
-    {
-        HAL_GPIO_WritePin(PRECHARGE_GPIO_Port, PRECHARGE_Pin, GPIO_PIN_RESET);
-    }
-
-    return dcLinkCharged ? INVERTER_STOP : INVERTER_PRECHARGE;
+    return charged ? INVERTER_STOP : INVERTER_PRECHARGE;
 }
 
 bool Inverter_IsRamping(uint16_t targetHz)
@@ -146,33 +135,28 @@ bool Inverter_ReadMeasurements(InverterMeasurements_t *measurements, uint32_t *s
         return false;
     }
 
-    int16_t vdcCounts;
+    int32_t vdcMv;
     CurrentSquares_t squares;
     bool rmsReady;
     /* The ISR is the only writer and can preempt this reader. */
     do
     {
         *sequence = sampleSequence;
-        __DMB();
-        vdcCounts = latestVdcCounts;
+        vdcMv = latestVdcMv;
         squares = latestCurrentSquares;
         rmsReady = currentRmsReady;
-        __DMB();
     } while (*sequence != sampleSequence);
 
-    const float adcMvPerCount = 2652.0f / 2048.0f;
-    const float dividerRatio = (4.0f * 499000.0f + 6200.0f) / 6200.0f;
-    const float amc1211Gain = 1.0f;
     const float amc1200Gain = 8.0f;
     const float shuntOhms = 0.010f;
     *measurements = (InverterMeasurements_t){
-        .vdc_mv = (int32_t)(vdcCounts * (adcMvPerCount * dividerRatio / amc1211Gain)),
+        .vdc_mv = vdcMv,
         .current_rms_valid = rmsReady,
     };
     if (rmsReady)
     {
         const float samplesToMean = 1.0f / (float)rmsWindowSamples;
-        const float currentMaPerCount = adcMvPerCount / (amc1200Gain * shuntOhms);
+        const float currentMaPerCount = ADC_MV_PER_COUNT / (amc1200Gain * shuntOhms);
         measurements->i_main_ma = (int32_t)(sqrtf((float)squares.main * samplesToMean) * currentMaPerCount);
         measurements->i_aux_ma = (int32_t)(sqrtf((float)squares.aux * samplesToMean) * currentMaPerCount);
         measurements->i_n_ma = (int32_t)(sqrtf((float)squares.neutral * samplesToMean) * currentMaPerCount);
@@ -262,7 +246,21 @@ void Inverter_OnSamplesFromISR(const InverterSamples_t *samples)
         overcurrentTrip = false;
     }
 
-    ControlStepFromISR((uint16_t)request, !overcurrentTrip && (request & PWM_ALLOWED) != 0U);
+    const int32_t vdcMv = (int32_t)(samples->vdc * VDC_MV_PER_COUNT);
+    const bool charged = vdcMv > PRECHARGE_OFF_MV &&
+                         (dcLinkCharged || vdcMv >= inverterPrechargeThresholdMv);
+    if (charged != dcLinkCharged)
+    {
+        if (!charged)
+        {
+            commandWord &= ~PWM_ALLOWED;
+            DisableDrive();
+        }
+        HAL_GPIO_WritePin(PRECHARGE_GPIO_Port, PRECHARGE_Pin, charged ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        dcLinkCharged = charged;
+    }
+
+    ControlStepFromISR((uint16_t)request, charged && !overcurrentTrip && (request & PWM_ALLOWED) != 0U);
 
     currentSquares.main += (int32_t)samples->i_main * samples->i_main;
     currentSquares.aux += (int32_t)samples->i_aux * samples->i_aux;
@@ -275,8 +273,7 @@ void Inverter_OnSamplesFromISR(const InverterSamples_t *samples)
         currentRmsReady = true;
     }
 
-    latestVdcCounts = samples->vdc;
-    __DMB();
+    latestVdcMv = vdcMv;
     ++sampleSequence;
     samplesReady = true;
 }
